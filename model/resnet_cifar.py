@@ -131,7 +131,8 @@ def _resnet(arch, block, layers, pretrained, progress, **kwargs):
     model = ResNet(block, layers, **kwargs)
 
     if pretrained:
-        s = load_state_dict_from_url(model_urls[arch], progress=progress)
+        s = load_state_dict_from_url(model_urls[arch], progress=progress,map_location='cuda:4')
+        #s = load_state_dict_from_url(model_urls[arch], progress=progress)
         state_dict = OrderedDict()
         for k, v in s['state_dict'].items():
             if k.startswith('module.'):

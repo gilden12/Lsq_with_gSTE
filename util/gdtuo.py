@@ -93,7 +93,7 @@ class Optimizable:
             param.requires_grad_()  # keep gradient information...
             param.retain_grad()  # even if not a leaf...
             
-            if not name.endswith("a"):
+            if not name.endswith(".a"):
                 self.all_params_with_gradients.append(param)
                 #if(param != None):
                 #    print("name of param ",name," param to check if accumaltes",param.mean())
@@ -221,33 +221,63 @@ class SGD_for_gSTE(Optimizable):
             #    print("check excepts : ",name)
             if (convert_name(name) in modules_to_quantize.keys()) and name.endswith("quan_w_fn.a") and not(convert_name(name) in excepts.keys()):
                 #print("names that got in : ",name)
+                device = param.device
                 if not (name in self.eta.keys()):
-                    self.eta.update({name:torch.ones(param.size())*self.parameters["alpha_for_a"]})
-                    #print(self.eta[name])
+                    self.eta.update({name: torch.ones(param.size(), device=device, dtype=param.dtype) * self.parameters["alpha_for_a"]})
+                else:
+                    self.eta[name] = self.eta[name].to(device=device, dtype=param.dtype)
+
                 p = param.detach()
-                #print("check params: ",p)
-                c = save_gradients.get_dfdLdV(convert_name(name)).cuda()*save_gradients.get_dLdV_hat(convert_name(name)).cuda()*lsq.save_gradients.get_grad(convert_name(name)).cuda()*lsq.save_gradients.get_mult(convert_name(name)).cuda()
+                # assemble coefficient c on the right device/dtype
+                c = (
+                    save_gradients.get_dfdLdV(convert_name(name)).to(device=device, dtype=param.dtype)
+                    * save_gradients.get_dLdV_hat(convert_name(name)).to(device=device, dtype=param.dtype)
+                    * lsq.save_gradients.get_grad(convert_name(name)).to(device=device, dtype=param.dtype)
+                    * lsq.save_gradients.get_mult(convert_name(name)).to(device=device, dtype=param.dtype)
+                )
                 #print(" check c elements : ",c.mean())
                 
                 #if name.endswith("quan_a_fn.a"):
                 #    print(" check c of quan_a_fn.a : ",c)
-                vdivs_Qq = lsq.save_gradients.get_vdivs(convert_name(name)).cuda()        
+                vdivs_Qq = lsq.save_gradients.get_vdivs(convert_name(name)).to(device=device, dtype=param.dtype)
 
-                both_hold = torch.where( torch.logical_and((p.ge(vdivs_Qq) ) , (((1/(1-self.eta[name].cuda() * c ))*p).lt(vdivs_Qq))) , 1 , 0)
-                none_hold = torch.where( torch.logical_and((torch.logical_not((p.ge(vdivs_Qq) ))) , (torch.logical_not(((1/(1-self.eta[name].cuda() * c ))*p).lt(vdivs_Qq)))) , 1 , 0)
-                check=0
-                while both_hold.sum() > 0 and none_hold.sum()>0:
+                both_hold = torch.where(
+                    torch.logical_and(
+                        (p.ge(vdivs_Qq)),
+                        (((1/(1 - self.eta[name] * c)) * p).lt(vdivs_Qq))
+                    ), 1, 0)
+
+                none_hold = torch.where(
+                    torch.logical_and(
+                        torch.logical_not(p.ge(vdivs_Qq)),
+                        torch.logical_not(((1/(1 - self.eta[name] * c)) * p).lt(vdivs_Qq))
+                    ), 1, 0)
+
+                # Backtracking: shrink eta whenever EITHER ambiguity occurs
+                while (both_hold.sum() > 0) or (none_hold.sum() > 0):
                     #print(self.eta[name])
-                    self.eta[name] = torch.where(torch.logical_or(both_hold, none_hold),self.eta[name].detach().cuda()/2,self.eta[name].detach().cuda())
+                    self.eta[name] = torch.where(
+                        torch.logical_or(both_hold.bool(), none_hold.bool()),
+                        self.eta[name].detach() / 2,
+                        self.eta[name].detach()
+                    )
                     
-                    both_hold = torch.where( torch.logical_and((p.ge(vdivs_Qq)) , (((1/(1-self.eta[name].cuda() * c ))*p).lt(vdivs_Qq))) , 1 , 0)
-                    none_hold = torch.where( torch.logical_and((torch.logical_not(p.ge(vdivs_Qq))) , (torch.logical_not(((1/(1-self.eta[name].cuda() * c ))*p).lt(vdivs_Qq)))) , 1 , 0)
+                    both_hold = torch.where(
+                        torch.logical_and(
+                            (p.ge(vdivs_Qq)),
+                            (((1/(1 - self.eta[name] * c)) * p).lt(vdivs_Qq))
+                        ), 1, 0)
+                    none_hold = torch.where(
+                        torch.logical_and(
+                            torch.logical_not(p.ge(vdivs_Qq)),
+                            torch.logical_not(((1/(1 - self.eta[name] * c)) * p).lt(vdivs_Qq))
+                        ), 1, 0)
 
                     #if check>=1:
                     #    print(self.eta[name])
                     #check+=1
 
-                params[name] = torch.where(p.ge(vdivs_Qq) , p , ((1/(1-self.eta[name].cuda() * c ))*p).detach())
+                params[name] = torch.where(p.ge(vdivs_Qq), p, ((1/(1 - self.eta[name] * c)) * p).detach())
                 #check = torch.where(p.ge(vdivs_Qq) , 1 , 2)
                 #print("check params: ",params[name])
                 
@@ -570,7 +600,7 @@ class ModuleWrapper(Optimizable):
         #w_params = []
         for name, param in module.named_parameters(recurse=True):
             
-            if name.endswith("a"):
+            if name.endswith(".a"):
                 #print("inside mw a mean is : ",param.mean()," a var is : ",param.var())
                 a_params.append(param)
                 #a_params.append( param)
@@ -698,4 +728,3 @@ class ModuleWrapper(Optimizable):
 
         for k, v in self.module.named_parameters(recurse=True):
             set_param(self.module, k, v)
-

@@ -19,6 +19,74 @@ import os
 os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 from packaging.version import parse, Version
 from util.gdtuo import *
+# dump_once_per_run_py37_logs.py
+from datetime import datetime
+from pathlib import Path
+from typing import List, Optional, Union, Dict, Any
+
+Number = Union[int, float]
+
+# ---------------------------------------------------------------------------
+# Globals that make the “one file per Python run” rule work
+_RUN_ID = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+_FILE_HANDLE: Optional[Path] = None
+# ---------------------------------------------------------------------------
+
+
+def dump_three_lists(
+    a: List[Number],
+    b: List[Number],
+    c: List[Number],
+    name_a: str,
+    name_b: str,
+    name_c: str,
+    path: Union[str, Path],
+    base_name: str = "data",
+    log_params: Optional[Dict[str, Any]] = None,  # <‑‑ NEW
+) -> Path:
+    """
+    Write three numeric lists to *one* TXT file per Python run.
+    Subsequent calls in the same run overwrite the file.
+
+    Parameters
+    ----------
+    log_params : dict, optional
+        If given, each key–value pair is written at the top of the file
+        as "key: value" before the column headers.
+    """
+    global _FILE_HANDLE
+
+    path = Path(path).expanduser()
+    path.mkdir(parents=True, exist_ok=True)
+
+    if _FILE_HANDLE is None:                           # first call this run
+        _FILE_HANDLE = path / f"{base_name}_{_RUN_ID}.txt"
+
+    if _FILE_HANDLE.exists():                          # overwrite on repeat
+        _FILE_HANDLE.unlink()
+
+    # Normalise list lengths
+    max_len = max(len(a), len(b), len(c))
+    pad = lambda lst: lst + [""] * (max_len - len(lst))
+    a_p, b_p, c_p = map(pad, (a, b, c))
+
+    # ---------------- write file -----------------
+    with _FILE_HANDLE.open("w", encoding="utf-8") as f:
+        # 1. Optional run‑level parameters
+        if log_params:
+            for k, v in log_params.items():
+                f.write(f"{k}: {v}\n")
+            f.write("\n")                # blank line before the table
+
+        # 2. Column headers
+        f.write(f"{name_a}\t{name_b}\t{name_c}\n")
+
+        # 3. Rows
+        for x, y, z in zip(a_p, b_p, c_p):
+            f.write(f"{x}\t{y}\t{z}\n")
+
+    return _FILE_HANDLE
+
 
 def set_global_seed(seed: int) -> None:
     """
@@ -172,7 +240,7 @@ def set_random_seed(random_seed):
 
     np.random.seed(random_seed)
     random.seed(random_seed)
-a_opt_lr=1e4
+a_opt_lr=1e2
 using_gdtuo=True
 #Which solution to use for the problem of depending on the future:
 # -1 - regular STE 
@@ -182,9 +250,11 @@ using_gdtuo=True
 # 2 - Updating all times together
 # 3 - analytical solution for MetaNetwork
 # 4 - STE towers
-num_solution = 2
+num_solution = -1
 
 def main():
+    print("2checkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk her ey es dfdsfds fs !!!!!!!!!!!!!!!!!!!!!!!!!!   ")
+
     print("Num solution is : ",num_solution)
     #print("Regular LSQ, Seed = 0")
     #Reproducability and comparisons
@@ -230,6 +300,7 @@ def main():
         # will introduce some fluctuations in a narrow range.
         t.backends.cudnn.benchmark = True
         t.backends.cudnn.deterministic = False
+    print("3checkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk her ey es dfdsfds fs !!!!!!!!!!!!!!!!!!!!!!!!!!   ")
 
     # Initialize data loader
     train_loader, val_loader, test_loader = util.load_data(args.dataloader)
@@ -237,13 +308,20 @@ def main():
                 '\n          Training Set = %d (%d)' % (len(train_loader.sampler), len(train_loader)) +
                 '\n        Validation Set = %d (%d)' % (len(val_loader.sampler), len(val_loader)) +
                 '\n              Test Set = %d (%d)' % (len(test_loader.sampler), len(test_loader)))
+    print("7checkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk her ey es dfdsfds fs !!!!!!!!!!!!!!!!!!!!!!!!!!   ")
 
     # Create the model
     model = create_model(args)
     T=len(train_loader)
+    print("8checkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk her ey es dfdsfds fs !!!!!!!!!!!!!!!!!!!!!!!!!!   ")
+
     modules_to_replace = quan.find_modules_to_quantize(model, args.quan,num_solution, T)
+    print("10checkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk her ey es dfdsfds fs !!!!!!!!!!!!!!!!!!!!!!!!!!   ")
+
     modules_to_replace_temp=dict(modules_to_replace)
     model = quan.replace_module_by_names(model, modules_to_replace)
+    print("11checkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk her ey es dfdsfds fs !!!!!!!!!!!!!!!!!!!!!!!!!!   ")
+
     #tbmonitor.writer.add_graph(model, input_to_model=train_loader.dataset[0][0].unsqueeze(0))
     logger.info('Inserted quantizers into the original model')
 
@@ -261,6 +339,8 @@ def main():
     criterion = t.nn.CrossEntropyLoss().to(args.device.type)
 
     # optimizer = t.optim.Adam(model.parameters(), lr=args.optimizer.learning_rate)
+    print("1checkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk her ey es dfdsfds fs !!!!!!!!!!!!!!!!!!!!!!!!!!   ")
+
     if num_solution == 0:
         main_analyticalgSTE(model,args,modules_to_replace_temp,train_loader,logger,test_loader,criterion,monitors,val_loader,start_epoch,tbmonitor,log_dir)
     elif  num_solution == -1:
@@ -315,6 +395,7 @@ def main_original(model,args,modules_to_replace_temp,train_loader,logger,test_lo
     logger.info('If you have any questions or suggestions, please visit: github.com/zhutmost/lsq-net')
 
 def main_analyticalgSTE(model,args,modules_to_replace_temp,train_loader,logger,test_loader,criterion,monitors,val_loader,start_epoch,tbmonitor,log_dir):
+    print("checkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk her ey es dfdsfds fs !!!!!!!!!!!!!!!!!!!!!!!!!!   ")
     a_params_list=[]
     other_params_list=[]
     
@@ -338,7 +419,7 @@ def main_analyticalgSTE(model,args,modules_to_replace_temp,train_loader,logger,t
     
     
     #gdtuo support
-    optim = SGD_for_gSTE(0.01,0.0,1e3)
+    optim = SGD_for_gSTE(args.optimizer.learning_rate,0.0,a_opt_lr)
     mw = ModuleWrapper(model, optim, modules_to_replace_temp,args.quan.excepts)
     print(" check modules_to_replace_temp : ",modules_to_replace_temp)
     print(" check args.quan.excepts : ",args.quan.excepts)
@@ -401,7 +482,8 @@ def main_analyticalgSTE(model,args,modules_to_replace_temp,train_loader,logger,t
     #         handlers_grad_flip.append(m.register_full_backward_hook(partial(check_grad_flip_hook, name)))
     
     print("len of alphlist = ",len(handlers))
-
+    train_top1_list=[]
+    test_top1_list = []
     if not using_gdtuo:
         mw=model
     if args.eval:
@@ -416,8 +498,19 @@ def main_analyticalgSTE(model,args,modules_to_replace_temp,train_loader,logger,t
             logger.info('>>>>>>>> Epoch %3d' % epoch)
             t_top1, t_top5, t_loss = process.train_analytical(train_loader, mw,using_gdtuo, criterion, optimizer,a_optimizer,
                                                    lr_scheduler, epoch, monitors, args)
-            v_top1, v_top5, v_loss = process.validate(val_loader, mw, criterion, epoch, monitors, args)
-
+            v_top1, v_top5, v_loss = 0 , 0, 0
+            
+            v_top1, v_top5, v_loss = process.validate(test_loader, mw, criterion, epoch, monitors, args)
+            
+            train_top1_list.append(t_top1)
+            test_top1_list.append(v_top1)
+            run_cfg = {
+                    "a_learning_rate": a_opt_lr,
+                    "num_solution": num_solution
+                    
+            }
+            dump_three_lists(train_top1_list, test_top1_list, [6], "train_top1", "test_top1", "C",path="/home/gild/analytical_gSTE_from_may_19/Lsq_with_gSTE/out", log_params=run_cfg  )
+            
             tbmonitor.writer.add_scalars('Train_vs_Validation/Loss', {'train': t_loss, 'val': v_loss}, epoch)
             tbmonitor.writer.add_scalars('Train_vs_Validation/Top1', {'train': t_top1, 'val': v_top1}, epoch)
             tbmonitor.writer.add_scalars('Train_vs_Validation/Top5', {'train': t_top5, 'val': v_top5}, epoch)

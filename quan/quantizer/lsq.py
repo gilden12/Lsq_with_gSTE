@@ -23,6 +23,12 @@ def round_pass(x):
     y_grad = x
     return (y - y_grad).detach() + y_grad
 
+# Straight-through sign: forward = sign(x), backward = identity
+def sign_pass(x: t.Tensor) -> t.Tensor:
+    y = x.sign()
+    y_grad = x
+    return (y - y_grad).detach() + y_grad
+
 thd_learn_list=[]
 thd_list=[]
 x=np.array([0])
@@ -67,7 +73,9 @@ class Save_prev_params(InplaceFunction):
         if grad_output == None:
             print (" None here")
         a,xdivs=ctx.saved_tensors
-        sdivx=1/xdivs
+        # Safe, sign-preserving inverse to avoid division-by-zero when xdivs == 0
+        eps = 1e-8
+        sdivx = xdivs.sign() / (xdivs.abs().clamp_min(eps))
         save_gradients.update_grad(ctx.name, grad_output)
 
         #a_tensor=t.full(sdivx.size(),a.item()).cuda()
@@ -86,7 +94,51 @@ class Save_prev_params(InplaceFunction):
 
         save_gradients.update_mult(ctx.name, mult_calc)
 
-        return t.zeros(ctx.sizex).cuda() , t.zeros(ctx.sizea).cuda(), None,None,None,None
+        # return zeros on the correct device/dtype
+        return xdivs.new_zeros(ctx.sizex), a.new_zeros(ctx.sizea), None, None, None, None
+
+
+class Save_prev_paramsPassthrough(InplaceFunction):
+    """
+    Same as Save_prev_params but does NOT cut the gradient to the first input.
+    We still record grad and the piecewise multiplier for analytical 'a' updates.
+    """
+    @staticmethod
+    def forward(ctx, x , a, name, xdivs, Qp, Qn):
+        ctx.save_for_backward(a, xdivs)
+        ctx.name = name
+        ctx.Qp = Qp
+        ctx.Qn = Qn
+        ctx.sizex = x.shape
+        ctx.sizea = a.shape
+        return x
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if grad_output is None:
+            return None, None, None, None, None, None
+        a, xdivs = ctx.saved_tensors
+        # safe, sign-preserving inverse to avoid div-by-zero
+        eps = 1e-8
+        sdivx = xdivs.sign() / (xdivs.abs().clamp_min(eps))
+
+        save_gradients.update_grad(ctx.name, grad_output)
+
+        a_tensor = a
+        checkge0 = xdivs.ge(0)
+        mult_calc = t.where(checkge0 * a_tensor.le(ctx.Qp * sdivx - 0.5), 1, 0)
+        mult_calc = t.where(checkge0 * a_tensor.le(ctx.Qp * sdivx) * a_tensor.ge(ctx.Qp * sdivx - 0.5), (1 + a), mult_calc)
+        mult_calc = t.where(checkge0 * a_tensor.le(ctx.Qp * sdivx + 0.5) * a_tensor.ge(ctx.Qp * sdivx), a, mult_calc)
+
+        checkle0 = xdivs.le(0)
+        mult_calc = t.where(checkle0 * a_tensor.le(ctx.Qn * sdivx - 0.5), 1, mult_calc)
+        mult_calc = t.where(checkle0 * a_tensor.le(ctx.Qn * sdivx) * a_tensor.ge(ctx.Qn * sdivx - 0.5), (1 + a), mult_calc)
+        mult_calc = t.where(checkle0 * a_tensor.le(ctx.Qn * sdivx + 0.5) * a_tensor.ge(ctx.Qn * sdivx), a, mult_calc)
+
+        save_gradients.update_mult(ctx.name, mult_calc)
+
+        # pass gradient through to x; keep zeros for 'a'
+        return grad_output, a.new_zeros(ctx.sizea), None, None, None, None
 
 
 class grad_a(InplaceFunction):
@@ -112,8 +164,8 @@ class grad_a(InplaceFunction):
         #save_gradients.update_grad_for_flip(ctx.name,grad_output * a)
         #print("grad_output.detach()*a_grad.detach() ",grad_output.detach()*a_grad.detach())
         #print("here 2 ")
-        #return grad_output.detach()*a_grad.detach(), None,t.zeros(ctx.sizex).cuda(),None
-        return t.ones(a_grad.shape).cuda(), None,t.zeros(ctx.sizex).cuda(),None
+        # return device-aware tensors
+        return a_grad.new_ones(a_grad.shape), None, grad_output.new_zeros(ctx.sizex), None
 
 
 class Calc_grad_a_STE(InplaceFunction):
@@ -167,7 +219,7 @@ class Calc_grad_a_STE_Meta(InplaceFunction):
         #else:
         #    print("check here now")
         #print("b is : ",b.sum())
-        return a*grad_output.detach(), t.zeros(a.shape).cuda(), t.zeros(b.shape).cuda(), None
+        return a*grad_output.detach(), a.new_zeros(a.shape), b.new_zeros(b.shape), None
 
 class Clamp_STE(InplaceFunction):
 
@@ -188,7 +240,7 @@ class Clamp_STE(InplaceFunction):
         mask1 = Variable(ctx._mask1.type_as(grad_output.data))
 
         mask2 = Variable(ctx._mask2.type_as(grad_output.data))
-        return grad_output * mask1,grad_output * mask2, None, None,t.zeros(ctx.shapea).cuda()
+        return grad_output * mask1, grad_output * mask2, None, None, grad_output.new_zeros(ctx.shapea)
 
 
 class save_gradients():
@@ -256,6 +308,7 @@ class LsqQuan(Quantizer):
         self.is_weight=False
         self.mean_of_input=0
         self.get_v_hat_grads = False
+        self.bit=bit
         if all_positive:
             assert not symmetric, "Positive quantization cannot be symmetric"
             # unsigned activation is quantized to [0, 2^b-1]
@@ -285,6 +338,11 @@ class LsqQuan(Quantizer):
         self.num_solution=0
         self.T=0
         self.counter=0
+        self._fp32_cached_weight = None
+        self._fp32_init_done = False
+        self.fp32_quant_init_mode = None
+        self.prefers_single_phase = False
+        self.x_from_quant = None
     def update_strname(self,strname):
         self.strname=strname
     
@@ -301,6 +359,7 @@ class LsqQuan(Quantizer):
             self.is_weight=True
             self.a=t.nn.Parameter(t.ones(x.size()))
             self.v_hat = t.nn.Parameter(t.ones(x.size()))
+            print("dmadamda mad madda madam 4444444")
             if self.num_solution == 2:
                 my_list = [i for i in x.size()]
                 my_list=[self.T]+my_list
@@ -346,15 +405,99 @@ class LsqQuan(Quantizer):
             else:
                 s_grad_scale=1.0
         s_scale = grad_scale(self.s, s_grad_scale)
-
+        
         x = x / s_scale
         x = t.clamp(x, self.thd_neg, self.thd_pos)
         x = round_pass(x)
         x = x * s_scale
         return x
+    
+    def forward_original_init_quan(self, x):#original forward from lsq
+        if self.per_channel:
+            if self.thd_pos !=0:
+                s_grad_scale = 1.0 / ((self.thd_pos * x.numel()) ** 0.5)
+            else:
+                s_grad_scale=1.0
+        else:
+            if self.thd_pos !=0:
+                s_grad_scale = 1.0 / ((self.thd_pos * x.numel()) ** 0.5)
+            else:
+                s_grad_scale=1.0
+        s_scale = grad_scale(self.s, s_grad_scale)
+        if self.x_from_quant ==None and self.is_weight:
+            self.x_from_quant = copy.deepcopy(x)
+            self.x_from_quant = self.x_from_quant / s_scale
+            self.x_from_quant = t.clamp(self.x_from_quant, self.thd_neg, self.thd_pos)
+            self.x_from_quant = round_pass(x)
+            self.x_from_quant = self.x_from_quant * s_scale
+        
+        return self.x_from_quant
 
     def forward_no_quantization(self, x):#no quantization
         return x
+
+    def reset_fp32_quant_init(self):
+        """Reset the cached FP32 weights so quantized init can run again."""
+        self._fp32_cached_weight = None
+        self._fp32_init_done = False
+        self.fp32_quant_init_mode = None
+        self.prefers_single_phase = False
+
+    def forward_quantized_init_fp32(self, x):
+        """Quantize once using LSQ-style rounding, then train weights in FP32."""
+        if not self.is_weight:
+            return x
+
+        self.prefers_single_phase = True
+
+        cache_miss = (
+            not self._fp32_init_done
+            or self._fp32_cached_weight is None
+            or self._fp32_cached_weight.shape != x.shape
+        )
+
+        if cache_miss:
+            self.fp32_quant_init_mode = 'lsq'
+            with t.no_grad():
+                eps = t.finfo(x.dtype).tiny
+                s_scale = self.s.detach().to(x.dtype)
+                s_scale = s_scale.clamp_min(eps)
+                x_scaled = x.detach() / s_scale
+                x_clamped = x_scaled.clamp(self.thd_neg, self.thd_pos)
+                x_rounded = x_clamped.round()
+                self._fp32_cached_weight = (x_rounded * s_scale).clone()
+            self._fp32_init_done = True
+        else:
+            self._fp32_cached_weight = x.detach().clone()
+
+        return x + (self._fp32_cached_weight - x.detach())
+
+    def forward_dorefa_quantized_init_fp32(self, x):
+        """Quantize once with DoReFa binary, then continue FP32 training."""
+        if not self.is_weight:
+            return x
+
+        self.prefers_single_phase = True
+
+        cache_miss = (
+            not self._fp32_init_done
+            or self._fp32_cached_weight is None
+            or self._fp32_cached_weight.shape != x.shape
+        )
+
+        if cache_miss:
+            self.fp32_quant_init_mode = 'dorefa_binary'
+            with t.no_grad():
+                x_detached = x.detach()
+                mean_abs = x_detached.abs().mean().clamp_min(1e-8)
+                x_q = t.sign(x_detached) * mean_abs
+                self._fp32_cached_weight = x_q.clone()
+            self._fp32_init_done = True
+        else:
+            self._fp32_cached_weight = x.detach().clone()
+
+        return x + (self._fp32_cached_weight - x.detach())
+
 
     
     def forward_analytical_gSTE(self, x):#with learn a gdtuo generalized optimizer
@@ -409,6 +552,312 @@ class LsqQuan(Quantizer):
 
         return x
     
+    def forward_dorefa_analytical_before_fix(self, x):
+        """
+        DoReFa‐style weight quant + analytical gSTE two‐phase forward.
+        Activations remain full precision.
+        Toggling self.get_v_hat_grads drives the two phases.
+        """
+        self.mean_of_input = x.mean()
+        if not self.is_weight:
+            return x
+
+        x_prev = x.detach()
+
+        # Phase 1: STE + quant
+        if not self.get_v_hat_grads:
+            x_tanh = t.tanh(x)
+            max_val = x_tanh.abs().max().clamp_min(1e-8)
+            x_norm = (x_tanh / max_val + 1.0) * 0.5
+
+            # surrogate on a
+            x_s = Calc_grad_a_STE.apply(x_norm, self.a, self.name)
+
+            # record prev‐step divisions and grads
+            x_s = Save_prev_params.apply(
+                x_s,              # x
+                self.a,           # a
+                self.strname,     # name
+                x_norm.detach(),  # xdivs
+                1.0,              # Qp  (pos bound)
+                -1.0              # Qn  (neg bound)
+            )
+
+            # DoReFa uniform k‐bit
+            levels = float(2**self.bit - 1)
+            x_q = round_pass(x_s * levels) / levels
+            x_q = x_q * 2.0 - 1.0
+            x_q = x_q * max_val
+
+            # clamp‐STE
+            x_q = Clamp_STE.apply(x_q, x_prev, -max_val, max_val, self.a)
+
+            # split gradient
+            return split_grad.apply(x_q, x_prev, self.v_hat)
+
+        # Phase 2: gather vdivs
+        else:
+            with t.no_grad():
+                x_tanh = t.tanh(x)
+                max_val = x_tanh.abs().max().clamp_min(1e-8)
+                x_norm = (x_tanh / max_val + 1.0) * 0.5
+
+                levels = float(2**self.bit - 1)
+                vdivs = x_norm * levels
+                save_gradients.update_vdivs(self.strname, vdivs)
+
+                x_q = (round_pass(vdivs) / levels) * 2.0 - 1.0
+                x_q = x_q * max_val
+
+            return split_grad.apply(x_q, x_prev, self.v_hat)
+
+
+    def forward_dorefa_analytical_second_version(self, x):
+        """
+        DoReFa‐style weight quant + analytical gSTE two‐phase forward.
+        Activations remain full precision.
+        Toggling self.get_v_hat_grads drives the two phases.
+        """
+        self.mean_of_input = x.mean()
+        if not self.is_weight:
+            return x
+
+        x_prev = x.detach()
+
+        # Phase 1: STE + quant
+        if not self.get_v_hat_grads:
+            x_tanh = t.tanh(x)
+            max_val = x_tanh.abs().max().clamp_min(1e-8)
+            x_norm = (x_tanh / max_val + 1.0) * 0.5
+
+            # surrogate on a
+            x_s = Calc_grad_a_STE.apply(x_norm, self.a, self.name)
+
+            # record prev‐step divisions and grads
+            x_s = Save_prev_params.apply(
+                x_s,              # x
+                self.a,           # a
+                self.strname,     # name
+                x_norm.detach(),  # xdivs
+                1.0,              # Qp  (pos bound)
+                -1.0              # Qn  (neg bound)
+            )
+
+            # DoReFa uniform k‐bit
+            levels = float(2**self.bit - 1)
+            x_q = round_pass(x_s * levels) / levels
+            x_q = x_q * 2.0 - 1.0
+            x_q = x_q * max_val
+
+            # clamp‐STE
+            x_q = Clamp_STE.apply(x_q, x_prev, -max_val, max_val, self.a)
+
+            # split gradient
+            #print("x_q is ",x_q/max_val)
+
+            return split_grad.apply(x_q, x_prev, self.v_hat)
+
+        # Phase 2: gather vdivs
+        else:
+            with t.no_grad():
+                x_tanh = t.tanh(x)
+                max_val = x_tanh.abs().max().clamp_min(1e-8)
+                x_norm = (x_tanh / max_val + 1.0) * 0.5
+
+                levels = float(2**self.bit - 1)
+                vdivs = x_norm * levels
+                save_gradients.update_vdivs(self.strname, vdivs)
+
+                x_q = (round_pass(vdivs) / levels) * 2.0 - 1.0
+                x_q = x_q * max_val
+            
+            #print("x_q is ",x_q/max_val)
+
+            return split_grad.apply(x_q, x_prev, self.v_hat)
+
+    def forward_dorefa_analytical_not_binary(self, x):
+        """
+        Two-phase DoReFa–gSTE forward inside LsqQuan.
+        """
+        # bypass activations
+        if not self.is_weight:
+            return x
+
+        # stash pure input for split_grad
+        x_prev = x.detach()
+
+        # — normalize into [0,1] —
+        x_tanh  = t.tanh(x)
+        max_val = x_tanh.abs().max().clamp_min(1e-8).detach()
+        x_norm  = (x_tanh / max_val + 1.0) * 0.5
+
+        # quant levels
+        levels = float(2 ** self.bit - 1)
+
+        if not self.get_v_hat_grads:
+            # — a) surrogate gradient on a —
+            x_s = Calc_grad_a_STE.apply(x_norm, self.a, self.name)
+
+            # — b) record integer divisions & incoming grad —
+            xdivs_int = x_s.detach() * levels
+            x_s = Save_prev_params.apply(
+                x_s,           # x
+                self.a,        # a
+                self.strname,  # name
+                xdivs_int,     # integer divisions
+                levels,        # Qp
+                0.0            # Qn
+            )
+
+            # — c) actual k-bit uniform quant + denorm —
+            x_q = round_pass(x_s * levels) / levels
+            x_q = (x_q * 2.0 - 1.0) * max_val
+
+            # — d) clamp-STE mask —
+            x_q = Clamp_STE.apply(
+                x_q,           # i
+                x_prev,        # x_parallel
+                -max_val,      # min_val
+                max_val,       # max_val
+                self.a         # a
+            )
+
+            # — e) split gradient —
+            #print("x_q is ",x_q)
+            return split_grad.apply(x_q, x_prev, self.v_hat)
+
+        else:
+            # — Phase 2: record integer vdivs —
+            with t.no_grad():
+                xdivs_int = x_norm * levels
+                save_gradients.update_vdivs(self.strname, xdivs_int)
+
+                # match Phase 1 output
+                x_q = round_pass(xdivs_int) / levels
+                x_q = (x_q * 2.0 - 1.0) * max_val
+            #print("x_q is ",x_q)
+            return split_grad.apply(x_q, x_prev, self.v_hat)
+
+
+    def forward_dorefa_analytical(self, x):#This might be better for the binary case implmenetaitng DOREFA more accuratly
+        """
+        Two-phase DoReFa–gSTE forward inside LsqQuan, with a proper binary (1-bit)
+        branch that uses "sign(x) * mean_abs(x)" instead of the tanh→max→round pipeline.
+        """
+        # 1) Bypass if this layer is quantizing activations rather than weights
+        if not self.is_weight:
+            return x
+
+        # 2) Stash a detached copy of x for use with split_grad later
+        x_prev = x.detach()
+
+        # 3) If bit == 1, do a proper DoReFa “binary” (sign × mean-abs) quantization,
+        #    but keep all the same two-phase / STE / split_grad machinery.
+        if self.bit == 1:
+            # --- Compute mean absolute scale (avoid div-by-zero) ---
+            mean_abs = x.abs().mean().clamp_min(1e-8)
+
+            if not self.get_v_hat_grads:
+                # (a) multiply incoming grad by 'a' (LSQ-style surrogate)
+                x_s = Calc_grad_a_STE.apply(x, self.a, self.name)
+
+                # (b) normalize to u = x/mean_abs and record divisions without cutting grad
+                u = x_s / mean_abs.detach()
+                u_prev = x_prev / mean_abs.detach()
+                u = Save_prev_paramsPassthrough.apply(
+                    u,            # normalized input
+                    self.a,       # a
+                    self.strname, # name
+                    u.detach(),   # xdivs (continuous, signed)
+                    1.0,          # Qp
+                    -1.0          # Qn
+                )
+
+                # (c) LSQ-like clamp STE on pre-quant signal u in [-1, +1]
+                u = Clamp_STE.apply(
+                    u,            # i (will be clamped)
+                    u_prev,       # x_parallel (detached)
+                    -1.0,
+                    1.0,
+                    self.a
+                )
+
+                # (d) DoReFa binary quantization with STE: sign pass on u, then scale back
+                u_q = sign_pass(u)
+                x_q = u_q * mean_abs.detach()
+
+                return split_grad.apply(x_q, x_prev, self.v_hat)
+
+            else:
+                # Phase 2: collect vdivs and match forward
+                with t.no_grad():
+                    eps = 1e-8
+                    u = (x / mean_abs).detach()
+                    # Store the reciprocal threshold: T = 1/|u|
+                    vdivs_Qq = 1.0 / (u.abs() + eps)
+                    save_gradients.update_vdivs(self.strname, vdivs_Qq)
+                    x_q = t.sign(x) * mean_abs
+                return split_grad.apply(x_q, x_prev, self.v_hat)
+
+        # 4) Otherwise (bit > 1), fall back to your original k-bit pipeline:
+        #    (“tanh → max → normalize to [0,1] → surrogate a grad → save bin indices →
+        #     round → denormalize → clamp → split_grad”)
+        #
+        #    This is verbatim from your existing code, unchanged.
+        #    You can compare side-by-side to ensure no typos were introduced.
+        #
+        # — normalize into [0,1] —
+        x_tanh  = t.tanh(x)
+        max_val = x_tanh.abs().max().clamp_min(1e-8).detach()
+        x_norm  = (x_tanh / max_val + 1.0) * 0.5
+
+        # quant levels = 2^k - 1
+        levels = float(2 ** self.bit - 1)
+
+        if not self.get_v_hat_grads:
+            # — (a) surrogate gradient on a —
+            x_s = Calc_grad_a_STE.apply(x_norm, self.a, self.name)
+
+            # — (b) record integer divisions & incoming grad —
+            xdivs_int = x_s.detach() * levels
+            x_s = Save_prev_params.apply(
+                x_s,           # x
+                self.a,        # a
+                self.strname,  # name
+                xdivs_int,     # integer divisions
+                levels,        # Qp
+                0.0            # Qn
+            )
+
+            # — (c) actual k-bit uniform quant + denorm —
+            x_q = round_pass(x_s * levels) / levels
+            x_q = (x_q * 2.0 - 1.0) * max_val
+
+            # — (d) clamp-STE mask —
+            x_q = Clamp_STE.apply(
+                x_q,           # i
+                x_prev,        # x_parallel
+                -max_val,      # min_val
+                max_val,       # max_val
+                self.a         # a
+            )
+
+            # — (e) split gradient —
+            return split_grad.apply(x_q, x_prev, self.v_hat)
+
+        else:
+            # — Phase 2: record integer vdivs —
+            with t.no_grad():
+                xdivs_int = x_norm * levels
+                save_gradients.update_vdivs(self.strname, xdivs_int)
+
+                # match Phase 1 output
+                x_q = round_pass(xdivs_int) / levels
+                x_q = (x_q * 2.0 - 1.0) * max_val
+
+            return split_grad.apply(x_q, x_prev, self.v_hat)
+
+
     def forward_delayed_updates(self, x):#original forward from lsq
         if self.per_channel:
             if self.thd_pos !=0:
@@ -560,12 +1009,19 @@ class LsqQuan(Quantizer):
     def forward(self, x):
         
         #return self.forward_no_quantization(x)
-
+        #return self.forward_quantized_init_fp32(x)
+        #return self.forward_analytical_gSTE( x)
+        use_do_re_fa=1
         if self.num_solution == -1:
+            return self.forward_original_init_quan(x)
             return self.forward_original( x)
         
         elif self.num_solution == 0:
-            return self.forward_analytical_gSTE( x)
+            if use_do_re_fa == 1:
+                #return self.forward_dorefa_analytical_not_binary(x)
+                return self.forward_dorefa_analytical(x)
+            return self.forward_dorefa_analytical_not_binary(x)
+            #return self.forward_analytical_gSTE( x)
         
         elif self.num_solution == 1:
             return self.forward_delayed_updates( x)
@@ -577,4 +1033,3 @@ class LsqQuan(Quantizer):
         else:
             print("Solution not defined")
         
-
